@@ -6,12 +6,14 @@
 #include <HTTPClient.h>
 #include <Adafruit_Fingerprint.h>
 #include <HardwareSerial.h>
+#include <Preferences.h>
 
 // ---------- CONFIG ----------
 #define WIFI_SSID     "Masneem"
 #define WIFI_PASSWORD "masooma3"
 #define WEBHOOK_URL   "https://script.google.com/macros/s/AKfycbycV5UTiE0le_e3Cnx2tB1VhhxKIhBYAWribMvCNbcEmSjF7-RXw5cYq0ohuscFt5cslg/exec"
 #define ADMIN_PIN     "1234"
+#define MAX_PENDING   60
 
 // ---------- LCD ----------
 LiquidCrystal_I2C lcd(0x27, 16, 2);
@@ -36,6 +38,19 @@ Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
 HardwareSerial mySerial(1);
 Adafruit_Fingerprint finger(&mySerial);
 
+// ---------- OFFLINE BUFFER ----------
+struct PendingRecord {
+  char  type;
+  int   fingerId;
+  char  reg[8];
+  char  week[8];
+};
+
+PendingRecord pendingQueue[MAX_PENDING];
+int           pendingCount = 0;
+
+Preferences   prefs;
+
 // ---------- GLOBALS ----------
 int    selectedWeek      = 0;
 int    nextFingerprintID = 1;
@@ -47,8 +62,69 @@ void studentAttend();
 void adminMenu();
 void enroll();
 void setWeek();
+void sendPending();
 
-// ---------- WIFI ----------
+// ---------- SAVE / LOAD QUEUE ----------
+void saveQueue() {
+  prefs.begin("queue", false);
+  prefs.putInt("count", pendingCount);
+  for (int i = 0; i < pendingCount; i++) {
+    String key = "r" + String(i);
+    prefs.putBytes(key.c_str(), &pendingQueue[i], sizeof(PendingRecord));
+  }
+  prefs.end();
+}
+
+void loadQueue() {
+  prefs.begin("queue", true);
+  pendingCount = prefs.getInt("count", 0);
+  if (pendingCount > MAX_PENDING) pendingCount = 0;
+  for (int i = 0; i < pendingCount; i++) {
+    String key = "r" + String(i);
+    prefs.getBytes(key.c_str(), &pendingQueue[i], sizeof(PendingRecord));
+  }
+  prefs.end();
+}
+
+void clearQueue() {
+  pendingCount = 0;
+  prefs.begin("queue", false);
+  prefs.clear();
+  prefs.end();
+}
+
+// ---------- DUPLICATE CHECK ----------
+bool isDuplicate(char type, int fingerId, const char* reg, const char* week) {
+  for (int i = 0; i < pendingCount; i++) {
+    if (strcmp(pendingQueue[i].week, week) != 0) continue;
+    if (type == 'f' && pendingQueue[i].type == 'f') {
+      if (pendingQueue[i].fingerId == fingerId) return true;
+    }
+    if (type == 'b' && pendingQueue[i].type == 'b') {
+      if (strcmp(pendingQueue[i].reg, reg) == 0) return true;
+    }
+  }
+  return false;
+}
+
+// ---------- QUEUE A RECORD ----------
+bool saveRecord(char type, int fingerId, const char* reg, const char* week) {
+  if (pendingCount >= MAX_PENDING) return false;
+  if (isDuplicate(type, fingerId, reg, week)) return false;
+
+  pendingQueue[pendingCount].type     = type;
+  pendingQueue[pendingCount].fingerId = fingerId;
+  strncpy(pendingQueue[pendingCount].reg,  reg,  7);
+  strncpy(pendingQueue[pendingCount].week, week, 7);
+  pendingQueue[pendingCount].reg[7]  = '\0';
+  pendingQueue[pendingCount].week[7] = '\0';
+
+  pendingCount++;
+  saveQueue();
+  return true;
+}
+
+// ---------- WIFI CONNECT ----------
 void connectWiFi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   lcd.clear();
@@ -59,41 +135,82 @@ void connectWiFi() {
   delay(1000);
 }
 
-// ---------- HTTPS GET ----------
+// ---------- ENSURE WIFI (reconnect if dropped) ----------
+void ensureWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  lcd.clear();
+  lcd.print("WiFi lost...");
+  lcd.setCursor(0, 1);
+  lcd.print("Reconnecting");
+
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) {
+    delay(500);
+    tries++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.clear();
+    lcd.print("WiFi OK");
+    delay(800);
+  } else {
+    lcd.clear();
+    lcd.print("WiFi FAILED");
+    lcd.setCursor(0, 1);
+    lcd.print("Check router");
+    delay(3000);
+  }
+}
+
+// ---------- HTTPS GET (15s timeout + 3 retries) ----------
 String httpsGet(String url) {
   WiFiClientSecure client;
   client.setInsecure();
 
-  HTTPClient http;
-  http.begin(client, url);
-  http.setTimeout(10000);
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-
-  int code = http.GET();
   String payload = "";
 
-  if (code > 0) {
-    payload = http.getString();
-    payload.trim();
-  } else {
-    payload = "HTTP_ERR_" + String(code);
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    HTTPClient http;
+    http.begin(client, url);
+    http.setTimeout(15000);
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
+    int code = http.GET();
+
+    if (code > 0) {
+      payload = http.getString();
+      payload.trim();
+      http.end();
+      return payload;
+    }
+
+    http.end();
+
+    if (attempt < 3) {
+      lcd.clear();
+      lcd.print("Retrying...");
+      lcd.setCursor(0, 1);
+      lcd.print("Attempt ");
+      lcd.print(attempt + 1);
+      lcd.print(" of 3");
+      delay(2000);
+    }
   }
 
-  http.end();
-  return payload;
+  return "HTTP_ERR_TIMEOUT";
 }
 
 // ---------- FIND NEXT FREE SLOT ON SENSOR ----------
-// Scans slot by slot so it always finds a truly empty slot
-// Works correctly even if fingerprints were deleted or gaps exist
 int getNextAvailableID() {
-  for (int id = 1; id < 128; id++) {  // sensor supports up to 127 IDs
+  for (int id = 1; id < 128; id++) {
     uint8_t p = finger.loadModel(id);
-    if (p != FINGERPRINT_OK) {
-      return id;  // this slot is empty — use it
-    }
+    if (p != FINGERPRINT_OK) return id;
   }
-  return -1;  // sensor is completely full
+  return -1;
 }
 
 // ---------- ADMIN PIN CHECK ----------
@@ -113,11 +230,7 @@ bool checkAdminPin() {
 
     while (entered.length() < 4) {
       char k = keypad.getKey();
-
-      if (k == '#') {
-        return false;
-      }
-
+      if (k == '#') return false;
       if (k == '*') {
         if (entered.length() > 0) {
           entered.remove(entered.length() - 1);
@@ -128,7 +241,6 @@ bool checkAdminPin() {
         }
         continue;
       }
-
       if (k >= '0' && k <= '9') {
         entered += k;
         lcd.print("*");
@@ -162,7 +274,6 @@ bool checkAdminPin() {
   lcd.setCursor(0, 1);
   lcd.print("Wait 30 secs");
   delay(30000);
-
   return false;
 }
 
@@ -171,7 +282,13 @@ void home() {
   lcd.clear();
   lcd.print("1.Attend");
   lcd.setCursor(0, 1);
-  lcd.print("2.Admin");
+  if (pendingCount > 0) {
+    lcd.print("2.Admin [");
+    lcd.print(pendingCount);
+    lcd.print("pnd]");
+  } else {
+    lcd.print("2.Admin");
+  }
 
   char k = keypad.getKey();
   while (!k) k = keypad.getKey();
@@ -201,27 +318,21 @@ void studentAttend() {
   lcd.print("Place Finger...");
 
   while (true) {
-
     char k = keypad.getKey();
 
-    // * = go back to home
-    if (k == '*') {
-      home();
-      return;
-    }
+    if (k == '*') { home(); return; }
 
-    // # = admin bypass
+    // ── # = admin bypass ──────────────────────────────
     if (k == '#') {
       lcd.clear();
       lcd.print("Admin PIN:");
       lcd.setCursor(0, 1);
 
-      String pinEntered = "";
-      bool pinCancelled = false;
+      String pinEntered  = "";
+      bool   pinCancelled = false;
 
       while (pinEntered.length() < 4) {
         char p = keypad.getKey();
-
         if (p == '*') {
           if (pinEntered.length() > 0) {
             pinEntered.remove(pinEntered.length() - 1);
@@ -240,7 +351,6 @@ void studentAttend() {
         }
       }
 
-      // Cancelled
       if (pinCancelled) {
         lcd.clear();
         lcd.print("Wk");
@@ -251,7 +361,6 @@ void studentAttend() {
         continue;
       }
 
-      // Wrong PIN
       if (pinEntered != ADMIN_PIN) {
         lcd.clear();
         lcd.print("Wrong PIN!");
@@ -267,18 +376,10 @@ void studentAttend() {
         continue;
       }
 
-      // PIN correct — enter reg no
-      lcd.clear();
-      lcd.print("Bypass Mode");
-      lcd.setCursor(0, 1);
-      lcd.print("Enter RegNo:");
-      delay(1000);
-
       lcd.clear();
       lcd.print("Enter RegNo:");
       lcd.setCursor(0, 1);
       input = "";
-
       bool regDone = false;
 
       while (!regDone) {
@@ -313,31 +414,26 @@ void studentAttend() {
             continue;
           }
 
-          lcd.clear();
-          lcd.print("Sending...");
-
           String weekStr = "WEEK" + String(selectedWeek);
-          String url = String(WEBHOOK_URL) +
-                       "?action=bypass" +
-                       "&reg=" + input +
-                       "&week=" + weekStr;
 
-          String response = httpsGet(url);
-          response.trim();
-
-          lcd.clear();
-          if (response.indexOf("OK") >= 0) {
-            lcd.print("Marked OK!");
-          } else if (response.indexOf("DUPLICATE") >= 0) {
+          if (isDuplicate('b', 0, input.c_str(), weekStr.c_str())) {
+            lcd.clear();
             lcd.print("Already Marked");
-          } else if (response.indexOf("NOT_FOUND") >= 0) {
-            lcd.print("Reg Not Found");
             lcd.setCursor(0, 1);
-            lcd.print("Check RegNo");
+            lcd.print("This Week");
           } else {
-            lcd.print("Err:");
-            lcd.setCursor(0, 1);
-            lcd.print(response.substring(0, 16));
+            bool ok = saveRecord('b', 0, input.c_str(), weekStr.c_str());
+            lcd.clear();
+            if (ok) {
+              lcd.print("Saved Locally");
+              lcd.setCursor(0, 1);
+              lcd.print("Total: ");
+              lcd.print(pendingCount);
+            } else {
+              lcd.print("Buffer Full!");
+              lcd.setCursor(0, 1);
+              lcd.print("Send Now");
+            }
           }
 
           delay(2000);
@@ -345,7 +441,6 @@ void studentAttend() {
         }
       }
 
-      // Back to finger screen
       lcd.clear();
       lcd.print("Wk");
       lcd.print(selectedWeek);
@@ -355,7 +450,7 @@ void studentAttend() {
       continue;
     }
 
-    // ── Normal finger scan ──────────────────────
+    // ── Normal finger scan ────────────────────────────
     uint8_t imgResult = finger.getImage();
 
     if (imgResult == FINGERPRINT_OK) {
@@ -390,37 +485,28 @@ void studentAttend() {
         continue;
       }
 
-      int matchedID = finger.fingerID;
-
-      lcd.clear();
-      lcd.print("Sending...");
-
+      int matchedID  = finger.fingerID;
       String weekStr = "WEEK" + String(selectedWeek);
-      String url = String(WEBHOOK_URL) +
-                   "?action=attendance" +
-                   "&fingerId=" + String(matchedID) +
-                   "&week=" + weekStr;
 
-      String response = httpsGet(url);
-      response.trim();
-
-      lcd.clear();
-      if (response.indexOf("OK") >= 0) {
-        lcd.print("Marked OK!");
-      } else if (response.indexOf("DUPLICATE") >= 0) {
+      if (isDuplicate('f', matchedID, "", weekStr.c_str())) {
+        lcd.clear();
         lcd.print("Already Marked");
-      } else if (response.indexOf("FP_NOT_MAPPED") >= 0) {
-        lcd.print("Not Registered");
         lcd.setCursor(0, 1);
-        lcd.print("Press # 4 Help");
-      } else if (response.indexOf("NOT_FOUND") >= 0) {
-        lcd.print("Reg Not Found");
-        lcd.setCursor(0, 1);
-        lcd.print("Press # 4 Help");
+        lcd.print("This Week");
       } else {
-        lcd.print("Err:");
-        lcd.setCursor(0, 1);
-        lcd.print(response.substring(0, 16));
+        bool ok = saveRecord('f', matchedID, "", weekStr.c_str());
+        lcd.clear();
+        if (ok) {
+          lcd.print("Saved! ID:");
+          lcd.print(matchedID);
+          lcd.setCursor(0, 1);
+          lcd.print("Total: ");
+          lcd.print(pendingCount);
+        } else {
+          lcd.print("Buffer Full!");
+          lcd.setCursor(0, 1);
+          lcd.print("Go Admin>Send");
+        }
       }
 
       delay(2000);
@@ -438,64 +524,184 @@ void studentAttend() {
 // ---------- ADMIN MENU ----------
 void adminMenu() {
 
-  if (!checkAdminPin()) {
-    home();
-    return;
-  }
+  if (!checkAdminPin()) { home(); return; }
 
   lcd.clear();
-  lcd.print("1.Set Week");
+  lcd.print("1.Wk 2.En 3.Send");
   lcd.setCursor(0, 1);
-  lcd.print("2.Enroll  #.Back");
+  lcd.print("#.Back Pnd:");
+  lcd.print(pendingCount);
 
   char k = keypad.getKey();
   while (!k) k = keypad.getKey();
 
   if (k == '1') setWeek();
   else if (k == '2') enroll();
+  else if (k == '3') sendPending();
   else home();
 }
 
-// ---------- SET WEEK ----------
+// ---------- SEND PENDING RECORDS ----------
+void sendPending() {
+
+  if (pendingCount == 0) {
+    lcd.clear();
+    lcd.print("Nothing to Send");
+    delay(2000);
+    adminMenu();
+    return;
+  }
+
+  ensureWiFi();
+
+  lcd.clear();
+  lcd.print("Sending ");
+  lcd.print(pendingCount);
+  lcd.print(" rec...");
+  delay(1000);
+
+  int sent        = 0;
+  int skipped     = 0;
+  int failed      = 0;
+
+  PendingRecord failedQueue[MAX_PENDING];
+  int           failedCount = 0;
+
+  for (int i = 0; i < pendingCount; i++) {
+
+    lcd.clear();
+    lcd.print("Sending ");
+    lcd.print(i + 1);
+    lcd.print("/");
+    lcd.print(pendingCount);
+    lcd.setCursor(0, 1);
+
+    PendingRecord& rec = pendingQueue[i];
+    String response    = "";
+
+    ensureWiFi();
+
+    if (rec.type == 'f') {
+      String url = String(WEBHOOK_URL)
+                 + "?action=attendance"
+                 + "&fingerId=" + String(rec.fingerId)
+                 + "&week="     + String(rec.week);
+      response = httpsGet(url);
+    } else {
+      String url = String(WEBHOOK_URL)
+                 + "?action=bypass"
+                 + "&reg="  + String(rec.reg)
+                 + "&week=" + String(rec.week);
+      response = httpsGet(url);
+    }
+
+    response.trim();
+
+    if (response.indexOf("OK") >= 0) {
+      lcd.print("OK");
+      sent++;
+    } else if (response.indexOf("DUPLICATE") >= 0) {
+      lcd.print("Duplicate-skip");
+      skipped++;
+    } else if (response.indexOf("NOT_FOUND") >= 0 ||
+               response.indexOf("FP_NOT_MAPPED") >= 0) {
+      lcd.print("Not found-skip");
+      skipped++;
+    } else {
+      lcd.print("ERR-keep");
+      failedQueue[failedCount++] = rec;
+      failed++;
+    }
+
+    delay(600);
+  }
+
+  pendingCount = failedCount;
+  for (int i = 0; i < failedCount; i++) pendingQueue[i] = failedQueue[i];
+  saveQueue();
+
+  lcd.clear();
+  lcd.print("Done! OK:");
+  lcd.print(sent);
+  lcd.setCursor(0, 1);
+  lcd.print("Skip:");
+  lcd.print(skipped);
+  lcd.print(" Fail:");
+  lcd.print(failed);
+  delay(3000);
+
+  adminMenu();
+}
+
+// ---------- SET WEEK (1-12, two-digit input) ----------
 void setWeek() {
   lcd.clear();
-  lcd.print("Set Week (1-9):");
+  lcd.print("Set Week (1-12):");
   lcd.setCursor(0, 1);
-  lcd.print("# = cancel");
+  lcd.print("# confirm *=Bk");
 
-  char k = keypad.getKey();
-  while (!k) k = keypad.getKey();
+  String weekInput = "";
 
-  if (k == '#') {
-    adminMenu();
-    return;
+  while (true) {
+    char k = keypad.getKey();
+    if (!k) continue;
+
+    if (k == '*') { adminMenu(); return; }
+
+    if (k >= '0' && k <= '9') {
+      if (weekInput.length() < 2) {
+        weekInput += k;
+        lcd.setCursor(0, 1);
+        lcd.print("                ");
+        lcd.setCursor(0, 1);
+        lcd.print("Week: ");
+        lcd.print(weekInput);
+      }
+    }
+
+    if (k == '#') {
+      if (weekInput.length() == 0) {
+        lcd.clear();
+        lcd.print("Enter a number!");
+        delay(1000);
+        lcd.clear();
+        lcd.print("Set Week (1-12):");
+        lcd.setCursor(0, 1);
+        lcd.print("# confirm *=Bk");
+        continue;
+      }
+
+      int week = weekInput.toInt();
+
+      if (week < 1 || week > 12) {
+        lcd.clear();
+        lcd.print("Invalid! 1-12");
+        delay(1500);
+        weekInput = "";
+        lcd.clear();
+        lcd.print("Set Week (1-12):");
+        lcd.setCursor(0, 1);
+        lcd.print("# confirm *=Bk");
+        continue;
+      }
+
+      selectedWeek = week;
+      lcd.clear();
+      lcd.print("Week ");
+      lcd.print(selectedWeek);
+      lcd.print(" is set!");
+      lcd.setCursor(0, 1);
+      lcd.print("Students ready");
+      delay(2000);
+      home();
+      return;
+    }
   }
-
-  if (k < '1' || k > '9') {
-    lcd.clear();
-    lcd.print("Invalid Week");
-    delay(1000);
-    adminMenu();
-    return;
-  }
-
-  selectedWeek = k - '0';
-
-  lcd.clear();
-  lcd.print("Week ");
-  lcd.print(selectedWeek);
-  lcd.print(" is set!");
-  lcd.setCursor(0, 1);
-  lcd.print("Students ready");
-  delay(2000);
-
-  home();
 }
 
 // ---------- ENROLL ----------
 void enroll() {
 
-  // Check if sensor is full before starting
   if (nextFingerprintID == -1) {
     lcd.clear();
     lcd.print("Sensor Full!");
@@ -525,7 +731,6 @@ void enroll() {
     return;
   }
 
-  // Check if finger already enrolled on sensor
   if (finger.fingerFastSearch() == FINGERPRINT_OK) {
     lcd.clear();
     lcd.print("Already Exists");
@@ -543,7 +748,6 @@ void enroll() {
   while (finger.getImage() != FINGERPRINT_NOFINGER);
   lcd.clear();
   lcd.print("Place Again");
-
   while (finger.getImage() != FINGERPRINT_OK);
 
   if (finger.image2Tz(2) != FINGERPRINT_OK) {
@@ -564,7 +768,6 @@ void enroll() {
     return;
   }
 
-  // Store on sensor at next available slot
   if (finger.storeModel(nextFingerprintID) != FINGERPRINT_OK) {
     lcd.clear();
     lcd.print("Store Failed");
@@ -574,7 +777,6 @@ void enroll() {
   }
 
   int assignedID = nextFingerprintID;
-
   lcd.clear();
   lcd.print("Finger Saved!");
   lcd.setCursor(0, 1);
@@ -582,7 +784,6 @@ void enroll() {
   lcd.print(assignedID);
   delay(1000);
 
-  // Enter reg no to link with this fingerprint
   lcd.clear();
   lcd.print("Enter RegNo:");
   lcd.setCursor(0, 1);
@@ -623,18 +824,18 @@ void enroll() {
       lcd.clear();
       lcd.print("Saving...");
 
-      String url = String(WEBHOOK_URL) +
-                   "?action=enroll" +
-                   "&fingerId=" + String(assignedID) +
-                   "&reg=" + input;
+      String url = String(WEBHOOK_URL)
+                 + "?action=enroll"
+                 + "&fingerId=" + String(assignedID)
+                 + "&reg="      + input;
 
+      ensureWiFi();
       String response = httpsGet(url);
       response.trim();
 
       lcd.clear();
       if (response.indexOf("ENROLLED") >= 0) {
         lcd.print("Enrolled OK!");
-        // Scan sensor for next truly free slot
         nextFingerprintID = getNextAvailableID();
       } else if (response.indexOf("FP_EXISTS") >= 0) {
         lcd.print("FP Duplicate");
@@ -671,7 +872,6 @@ void setup() {
   mySerial.begin(57600, SERIAL_8N1, 20, 21);
   finger.begin(57600);
 
-  // Verify sensor is connected
   if (finger.verifyPassword()) {
     lcd.clear();
     lcd.print("Sensor OK");
@@ -686,8 +886,6 @@ void setup() {
 
   connectWiFi();
 
-  // Scan sensor slots to find next truly free ID
-  // Reliable even after restarts or if fingerprints were deleted
   lcd.clear();
   lcd.print("Scanning FP...");
   nextFingerprintID = getNextAvailableID();
@@ -702,6 +900,16 @@ void setup() {
     lcd.setCursor(0, 1);
     lcd.print(nextFingerprintID);
     delay(1500);
+  }
+
+  loadQueue();
+  if (pendingCount > 0) {
+    lcd.clear();
+    lcd.print("Resumed Queue:");
+    lcd.setCursor(0, 1);
+    lcd.print(pendingCount);
+    lcd.print(" pending");
+    delay(2000);
   }
 
   home();
